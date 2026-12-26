@@ -1,0 +1,112 @@
+name: ZeroS Workshop - Release trigger
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    # Manual run only checks the connection with a central preview.
+permissions: {}
+jobs:
+  dispatch:
+    if: ${{ github.repository == 'Zer0Synapse/Zero-Equalizer' && github.repository_owner == 'Zer0Synapse' && github.event.repository.private == false && github.event.repository.fork == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Request the central release notifier
+        env:
+          WORKSHOP_DISPATCH_TOKEN: ${{ secrets.WORKSHOP_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          """Forward only approved publication events to the central release scanner."""
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          EXPECTED_REPO = "Zer0Synapse/Zero-Equalizer"
+          EXPECTED_ID = 1451885736
+          EXPECTED_OWNER = "Zer0Synapse"
+          EXPECTED_OWNER_ID = 332394870
+          DISPATCH_URL = ("https://api.github.com/repos/Zer0Synapse/"
+                          "ZeroS-Workshop-Updates/actions/workflows/central-releases.yml/dispatches")
+
+          def mode_for(event, env):
+              repo = event.get("repository") or {}
+              owner = repo.get("owner") or {}
+              if (repo.get("full_name", "").casefold() != EXPECTED_REPO.casefold()
+                      or env.get("GITHUB_REPOSITORY", "").casefold() != EXPECTED_REPO.casefold()
+                      or repo.get("id") != EXPECTED_ID
+                      or owner.get("login", "").casefold() != EXPECTED_OWNER.casefold()
+                      or owner.get("id") != EXPECTED_OWNER_ID
+                      or repo.get("private") is not False
+                      or repo.get("fork") is not False
+                      or repo.get("visibility", "public") != "public"
+                      or env.get("GITHUB_RUN_ATTEMPT", "1") != "1"):
+                  return None
+              kind = env.get("GITHUB_EVENT_NAME")
+              if kind == "release" and event.get("action") == "published":
+                  release = event.get("release") or {}
+                  if (release.get("draft") is False and release.get("id")
+                          and release.get("published_at") and release.get("tag_name")):
+                      return "scan"
+              if (kind == "workflow_dispatch"
+                      and env.get("GITHUB_REF") == "refs/heads/main"
+                      and repo.get("default_branch") == "main"):
+                  # No arbitrary inputs: a manual verification never sends a release post.
+                  return "preview"
+              return None
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def dispatch(mode, token):
+              if mode not in {"scan", "preview"}:
+                  raise ValueError("Invalid dispatch mode")
+              request = urllib.request.Request(
+                  DISPATCH_URL,
+                  data=json.dumps({"ref": "main", "inputs": {"mode": mode}}).encode("utf-8"),
+                  headers={"Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "Authorization": "Bearer " + token,
+                           "User-Agent": "ZeroSWorkshopReleaseTrigger/1.0",
+                           "X-GitHub-Api-Version": "2022-11-28"},
+                  method="POST",
+              )
+              with urllib.request.build_opener(NoRedirect()).open(request, timeout=25) as response:
+                  status = response.getcode()
+                  if status not in (200, 204):
+                      raise RuntimeError("Unexpected dispatch status")
+              print(f"Central workflow dispatch accepted (mode={mode}, HTTP {status}).")
+              print("The central workflow applies public-release and duplicate safeguards.")
+
+          def main(env):
+              try:
+                  with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                      event = json.load(f)
+                  mode = mode_for(event, env)
+              except (OSError, KeyError, ValueError, TypeError, AttributeError):
+                  print("Invalid event context; no dispatch attempted.", file=sys.stderr)
+                  return 1
+              if mode is None:
+                  print("Skipped: event outside the approved scope.")
+                  return 0
+              token = env.get("WORKSHOP_DISPATCH_TOKEN", "")
+              if not token:
+                  print("WORKSHOP_DISPATCH_TOKEN not configured; instant dispatch skipped. Central scheduled discovery remains available.")
+                  return 0
+              try:
+                  dispatch(mode, token)
+              except urllib.error.HTTPError as exc:
+                  print(f"GitHub dispatch returned HTTP {exc.code}; check the token scope and expiry. No retry performed.",
+                        file=sys.stderr)
+                  return 1
+              except Exception:
+                  print("GitHub dispatch could not be confirmed; check Actions. No retry performed.", file=sys.stderr)
+                  return 1
+              return 0
+
+          if __name__ == "__main__":
+              sys.exit(main(os.environ))
+          PYTHON
